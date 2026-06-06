@@ -1,0 +1,81 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "phaho_pub_service.h"
+
+// 发布端应用服务：
+// 1) 管理连接生命周期
+// 2) 多生产者-单消费者异步发送
+// 3) 超时老化与重试
+class PubServiceAppalication : public pubIService {
+public:
+    explicit PubServiceAppalication(const std::string& server,
+                                    const std::string& userId,
+                                    int maxInflight = 64,
+                                    std::size_t maxQueueSize = 10000,
+                                    int retryTimeoutMs = 5000,
+                                    int maxRetry = 3);
+    ~PubServiceAppalication() override;
+
+    bool start();
+    void stop();
+
+    bool connect() override;
+    bool publish(const std::string& topic,
+                 const std::string& payload,
+                 int qos,
+                 bool retain,
+                 const std::string& messageId,
+                 DeliverySuccessHandler onSuccess,
+                 DeliveryFailureHandler onFailure) override;
+
+    int running; // 启用标志：1运行，0停止（按需求保留int）
+
+private:
+    struct PublishTask {
+        mqttPacked msg;
+        DeliverySuccessHandler onSuccess;
+        DeliveryFailureHandler onFailure;
+    };
+
+    struct RetryNode {
+        mqttPacked msg;
+        DeliverySuccessHandler onSuccess;
+        DeliveryFailureHandler onFailure;
+        int retryCount = 0;
+        int64_t lastSendAtMs = 0;
+    };
+
+    std::shared_ptr<phahoPubService> pahoService;
+
+    std::thread pubThread;                 // 单消费者发送线程
+    std::queue<PublishTask> pubMsgQueue;   // 待发送队列
+    std::mutex pubMsgQueueMutex;
+    std::condition_variable pubCv;
+    int maxnflight;                        // 飞行窗口
+    std::size_t maxQueue;                  // 背压阈值
+
+    std::unordered_map<std::string, RetryNode> retryMsgQueue; // 已发待ACK消息
+    std::thread retryThread;               // 超时轮询线程
+    std::mutex retryMutex;
+
+    std::atomic<bool> stopping;
+    int retryTimeoutMs;
+    int maxRetryTimes;
+
+    void pubLoop();
+    void retryLoop();
+
+    bool enqueueOne(const PublishTask& task);
+    void markDelivered(const std::string& messageId);
+    void clearAllQueues();
+};
