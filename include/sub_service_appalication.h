@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -10,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include "phaho_sub_service.h"
+#include "sub_i_service.h"
 
 // 订阅端应用服务：
 // 1) 入站削峰(ingress队列)
@@ -21,7 +22,12 @@ public:
     explicit subServiceAppalication(const std::string& server,
                                     const std::string& userId,
                                     int clientCnt = 4,
-                                    int maxReceive = 32);
+                                    int maxReceive = 32,
+                                    const std::string& backend = "paho",
+                                    const std::string& tuyaDeviceSecret = "",
+                                    uint16_t tuyaPort = 8883,
+                                    uint32_t tuyaKeepalive = 60,
+                                    uint32_t tuyaTimeoutMs = 2000);
     ~subServiceAppalication() override;
 
     bool start();
@@ -41,7 +47,8 @@ public:
     int maxRecive;    // 每轮最大消费数（按需求字段名保留）
 
 private:
-    std::shared_ptr<phahoSubService> pahoService;
+    std::shared_ptr<subIService> mqttService;
+    std::string backend;
 
     std::queue<mqttAssemblePacked> ingressMsgQueue; // 入站削峰队列
     std::mutex ingressMutex;

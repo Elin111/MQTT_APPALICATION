@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -10,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "phaho_pub_service.h"
+#include "pub_i_service.h"
 
 // 发布端应用服务：
 // 1) 管理连接生命周期
@@ -23,7 +24,12 @@ public:
                                     int maxInflight = 64,
                                     std::size_t maxQueueSize = 10000,
                                     int retryTimeoutMs = 5000,
-                                    int maxRetry = 3);
+                                    int maxRetry = 3,
+                                    const std::string& backend = "paho",
+                                    const std::string& tuyaDeviceSecret = "",
+                                    uint16_t tuyaPort = 8883,
+                                    uint32_t tuyaKeepalive = 60,
+                                    uint32_t tuyaTimeoutMs = 2000);
     ~PubServiceAppalication() override;
 
     bool start();
@@ -55,7 +61,8 @@ private:
         int64_t lastSendAtMs = 0;
     };
 
-    std::shared_ptr<phahoPubService> pahoService;
+    std::shared_ptr<pubIService> mqttService;
+    std::string backend;
 
     std::thread pubThread;                 // 单消费者发送线程
     std::queue<PublishTask> pubMsgQueue;   // 待发送队列

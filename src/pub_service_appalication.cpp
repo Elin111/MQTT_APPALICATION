@@ -1,38 +1,78 @@
 #include "pub_service_appalication.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <thread>
+
+#include "phaho_pub_service.h"
+#include "tuya_pub_service.h"
 
 PubServiceAppalication::PubServiceAppalication(const std::string& server,
                                                const std::string& userId,
                                                int maxInflight,
                                                std::size_t maxQueueSize,
                                                int retryTimeout,
-                                               int maxRetry)
+                                               int maxRetry,
+                                               const std::string& backend_,
+                                               const std::string& tuyaDeviceSecret,
+                                               uint16_t tuyaPort,
+                                               uint32_t tuyaKeepalive,
+                                               uint32_t tuyaTimeoutMs)
     : pubIService(server, userId),
       running(0),
-      pahoService(std::make_shared<phahoPubService>(server, userId)),
+      backend(backend_),
       maxnflight(maxInflight),
       maxQueue(maxQueueSize),
       stopping(false),
       retryTimeoutMs(retryTimeout),
       maxRetryTimes(maxRetry) {
-    pahoService->setOnConnected([this]() {
-        running = 1;
-        std::cout << "[PubApp] 连接建立，running=1" << std::endl;
-    });
+    std::transform(backend.begin(), backend.end(), backend.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-    pahoService->setOnConnectionLost([this](const std::string& cause) {
-        running = 0;
-        std::cerr << "[PubApp] 连接中断，running=0, cause=" << cause << std::endl;
-    });
+    if (backend == "tuya") {
+        mqttService = std::make_shared<tuyaPubService>(server,
+                                                       userId,
+                                                       tuyaDeviceSecret,
+                                                       tuyaPort,
+                                                       tuyaKeepalive,
+                                                       tuyaTimeoutMs);
+    } else {
+        backend = "paho";
+        mqttService = std::make_shared<phahoPubService>(server, userId);
+    }
 
-    // 说明：Paho的delivery_complete返回的是token message id，不一定等于业务messageId。
-    // MVP中主要以on_success回调删除retry队列，delivery_complete仅做日志或兜底处理。
-    pahoService->setOnDeliveryComplete([this](const std::string& messageId) {
-        markDelivered(messageId);
-    });
+    if (std::shared_ptr<phahoPubService> paho = std::dynamic_pointer_cast<phahoPubService>(mqttService)) {
+        paho->setOnConnected([this]() {
+            running = 1;
+            std::cout << "[PubApp] 连接建立，running=1" << std::endl;
+        });
+
+        paho->setOnConnectionLost([this](const std::string& cause) {
+            running = 0;
+            std::cerr << "[PubApp] 连接中断，running=0, cause=" << cause << std::endl;
+        });
+
+        paho->setOnDeliveryComplete([this](const std::string& messageId) {
+            markDelivered(messageId);
+        });
+    }
+
+    if (std::shared_ptr<tuyaPubService> tuya = std::dynamic_pointer_cast<tuyaPubService>(mqttService)) {
+        tuya->setOnConnected([this]() {
+            running = 1;
+            std::cout << "[PubApp] Tuya连接建立，running=1" << std::endl;
+        });
+
+        tuya->setOnConnectionLost([this](const std::string& cause) {
+            running = 0;
+            std::cerr << "[PubApp] Tuya连接中断，running=0, cause=" << cause << std::endl;
+        });
+
+        tuya->setOnDeliveryComplete([this](const std::string& messageId) {
+            markDelivered(messageId);
+        });
+    }
 }
 
 PubServiceAppalication::~PubServiceAppalication() {
@@ -66,11 +106,17 @@ void PubServiceAppalication::stop() {
     }
 
     clearAllQueues();
-    pahoService->disconnect();
+
+    if (std::shared_ptr<phahoPubService> paho = std::dynamic_pointer_cast<phahoPubService>(mqttService)) {
+        paho->disconnect();
+    }
+    if (std::shared_ptr<tuyaPubService> tuya = std::dynamic_pointer_cast<tuyaPubService>(mqttService)) {
+        tuya->disconnect();
+    }
 }
 
 bool PubServiceAppalication::connect() {
-    return pahoService->connect();
+    return mqttService && mqttService->connect();
 }
 
 bool PubServiceAppalication::publish(const std::string& topic,
@@ -125,10 +171,6 @@ void PubServiceAppalication::pubLoop() {
             }
         }
 
-        // 核心逻辑：
-        // 1) 单消费者线程从待发送队列取批次
-        // 2) 调用Paho异步发布
-        // 3) 发送后放入retryMsgQueue，等待成功回调或超时重试线程处理
         for (std::size_t i = 0; i < batch.size(); ++i) {
             RetryNode node;
             node.msg = batch[i].msg;
@@ -144,14 +186,14 @@ void PubServiceAppalication::pubLoop() {
                 }
             };
 
-            auto failureWrap = [this, id = batch[i].msg.messageId, userFailure = batch[i].onFailure](const std::string&,
-                                                                                                      const std::string& reason) {
+            auto failureWrap = [id = batch[i].msg.messageId, userFailure = batch[i].onFailure](const std::string&,
+                                                                                                const std::string& reason) {
                 if (userFailure) {
                     userFailure(id, reason);
                 }
             };
 
-            bool ok = pahoService->publish(batch[i].msg.topic,
+            bool ok = mqttService->publish(batch[i].msg.topic,
                                            batch[i].msg.payload,
                                            static_cast<int>(batch[i].msg.qos),
                                            batch[i].msg.retain,
@@ -190,9 +232,6 @@ void PubServiceAppalication::retryLoop() {
             }
         }
 
-        // 核心逻辑：超时老化
-        // - 到达超时时间：重发
-        // - 超过最大重试：销毁并回调失败
         for (std::size_t i = 0; i < timeoutNodes.size(); ++i) {
             RetryNode node = timeoutNodes[i];
 
@@ -223,20 +262,16 @@ void PubServiceAppalication::retryLoop() {
                 }
             };
 
-            bool ok = pahoService->publish(node.msg.topic,
-                                           node.msg.payload,
-                                           static_cast<int>(node.msg.qos),
-                                           node.msg.retain,
-                                           node.msg.messageId,
-                                           successWrap,
-                                           failureWrap);
+            mqttService->publish(node.msg.topic,
+                                 node.msg.payload,
+                                 static_cast<int>(node.msg.qos),
+                                 node.msg.retain,
+                                 node.msg.messageId,
+                                 successWrap,
+                                 failureWrap);
 
             std::lock_guard<std::mutex> lk(retryMutex);
-            if (ok) {
-                retryMsgQueue[node.msg.messageId] = node;
-            } else {
-                retryMsgQueue[node.msg.messageId] = node;
-            }
+            retryMsgQueue[node.msg.messageId] = node;
         }
     }
 }

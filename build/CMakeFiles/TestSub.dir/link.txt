@@ -1,0 +1,1 @@
+/usr/bin/c++     CMakeFiles/TestSub.dir/src/test_sub.cpp.o  -o TestSub  -Wl,-rpath,/home/vboxuser/MQTT_SEVR/MQTT_APPALICATION/build:/home/vboxuser/MQTT_SEVR/MQTT_APPALICATION/build/lib libmqtt_core.so -lpthread -lpaho-mqttpp3 -lpaho-mqtt3as lib/liblink_core.so lib/libmiddleware_implementation.so lib/libplatform_port.so lib/libutils_modules.so 
