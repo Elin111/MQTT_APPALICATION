@@ -33,6 +33,7 @@ CMakeFiles/mqtt_core.dir/src/sub_service_appalication.cpp.o: /home/vboxuser/MQTT
 
 CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: ../include/mqtt_types.h
 CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: ../include/pub_i_service.h
+CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: ../include/tuya_cacert.h
 CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: ../include/tuya_pub_service.h
 CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: ../src/tuya_pub_service.cpp
 CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: /home/vboxuser/MQTT_SEVR/tuya-iot-core-sdk/include/tuyalink_core.h
@@ -41,6 +42,7 @@ CMakeFiles/mqtt_core.dir/src/tuya_pub_service.cpp.o: /home/vboxuser/MQTT_SEVR/tu
 
 CMakeFiles/mqtt_core.dir/src/tuya_sub_service.cpp.o: ../include/mqtt_types.h
 CMakeFiles/mqtt_core.dir/src/tuya_sub_service.cpp.o: ../include/sub_i_service.h
+CMakeFiles/mqtt_core.dir/src/tuya_sub_service.cpp.o: ../include/tuya_cacert.h
 CMakeFiles/mqtt_core.dir/src/tuya_sub_service.cpp.o: ../include/tuya_sub_service.h
 CMakeFiles/mqtt_core.dir/src/tuya_sub_service.cpp.o: ../src/tuya_sub_service.cpp
 CMakeFiles/mqtt_core.dir/src/tuya_sub_service.cpp.o: /home/vboxuser/MQTT_SEVR/tuya-iot-core-sdk/include/tuyalink_core.h

@@ -1,5 +1,5 @@
 #include "tuya_sub_service.h"
-
+#include "tuya_cacert.h"
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -52,6 +52,8 @@ bool tuyaSubService::initClient() {
     config.on_connected = &tuyaSubService::onConnectedThunk;
     config.on_disconnect = &tuyaSubService::onDisconnectThunk;
     config.on_messages = &tuyaSubService::onMessagesThunk;
+    config.cacert = reinterpret_cast<const uint8_t*>(tuya_cacert_pem);
+    config.cacert_len = sizeof(tuya_cacert_pem);
 
     int ret = tuya_mqtt_init(&context, &config);
     if (ret != kTuyaOk) {
