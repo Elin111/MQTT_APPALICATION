@@ -31,6 +31,13 @@ public:
                    const std::string& messageId,
                    DeliverySuccessHandler onSuccess,
                    DeliveryFailureHandler onFailure) override;
+    bool unsubscribe(const std::string& topic,
+                     const std::string& payload,
+                     int qos,
+                     bool retain,
+                     const std::string& messageId,
+                     DeliverySuccessHandler onSuccess,
+                     DeliveryFailureHandler onFailure) override;
 
     void disconnect();
     bool isConnected() const;
@@ -38,6 +45,7 @@ public:
     void setOnConnected(const std::function<void()>& cb);
     void setOnConnectionLost(const std::function<void(const std::string&)>& cb);
     void setOnMessageArrived(const std::function<void(const mqttAssemblePacked&)>& cb);
+    
 
 private:
     static void onConnectedThunk(tuya_mqtt_context_t* context, void* user_data);

@@ -108,6 +108,34 @@ bool tuyaSubService::subscribe(const std::string& topic,
     return true;
 }
 
+bool tuyaSubService::unsubscribe(const std::string& topic,
+                                 const std::string&,
+                                 int qos,
+                                 bool,
+                                 const std::string& messageId,
+                                 DeliverySuccessHandler onSuccess,
+                                 DeliveryFailureHandler onFailure) {
+    if (!connectedFlag.load()) {
+        if (onFailure) {
+            onFailure(messageId, "not connected");
+        }
+        return false;
+    }
+
+    uint16_t msgid = mqtt_client_unsubscribe(context.mqtt_client, topic.c_str(), static_cast<uint8_t>(qos));
+    if (msgid == 0) {
+        if (onFailure) {
+            onFailure(messageId, "unsubscribe failed");
+        }
+        return false;
+    }
+
+    if (onSuccess) {
+        onSuccess(messageId);
+    }
+    return true;
+}
+
 void tuyaSubService::disconnect() {
     stopLoop.store(true);
     if (loopThread.joinable()) {
@@ -138,6 +166,8 @@ void tuyaSubService::setOnMessageArrived(const std::function<void(const mqttAsse
     std::lock_guard<std::mutex> lk(callbackMutex);
     onMessageArrived = cb;
 }
+
+
 
 void tuyaSubService::onConnectedThunk(tuya_mqtt_context_t*, void* user_data) {
     if (!user_data) {

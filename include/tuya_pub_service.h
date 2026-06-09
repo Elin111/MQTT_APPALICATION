@@ -38,7 +38,7 @@ public:
     void setOnConnected(const std::function<void()>& cb);
     void setOnConnectionLost(const std::function<void(const std::string&)>& cb);
     void setOnDeliveryComplete(const std::function<void(const std::string&)>& cb);
-
+    
 private:
     static void onConnectedThunk(tuya_mqtt_context_t* context, void* user_data);
     static void onDisconnectThunk(tuya_mqtt_context_t* context, void* user_data);

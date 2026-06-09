@@ -29,17 +29,17 @@ public:
         std::string tuyaSecret;
 
         if (backend == "tuya") {
-            server = envOrDefault("TUYA_HOST", "m1.tuyacn.com");
-            userId = envOrDefault("TUYA_DEVICE_ID", "");
-            tuyaSecret = envOrDefault("TUYA_DEVICE_SECRET", "");
+            server = (argc > 2 && argv[2]) ? argv[2] : envOrDefault("TUYA_HOST", "m1.tuyacn.com");
+            userId = (argc > 3 && argv[3]) ? argv[3] : envOrDefault("TUYA_DEVICE_ID", "");
+            tuyaSecret = (argc > 4 && argv[4]) ? argv[4] : envOrDefault("TUYA_DEVICE_SECRET", "");
         } else {
             backend = "paho";
-            server = envOrDefault("PAHO_SERVER", "tcp://127.0.0.1:1883");
-            userId = envOrDefault("PAHO_CLIENT_ID", "pub-client-001");
+            server = (argc > 2 && argv[2]) ? argv[2] : envOrDefault("PAHO_SERVER", "tcp://127.0.0.1:1883");
+            userId = (argc > 3 && argv[3]) ? argv[3] : envOrDefault("PAHO_CLIENT_ID", "pub-client-001");
         }
 
         if (backend == "tuya" && (userId.empty() || tuyaSecret.empty())) {
-            std::cerr << "[TestPub] 请设置 TUYA_DEVICE_ID / TUYA_DEVICE_SECRET 环境变量" << std::endl;
+            std::cerr << "[TestPub] 请传入: tuyaHost deviceId deviceSecret (或设置 TUYA_DEVICE_ID / TUYA_DEVICE_SECRET)" << std::endl;
             return 1;
         }
 
@@ -56,7 +56,17 @@ public:
                                    static_cast<uint32_t>(std::stoi(envOrDefault("TUYA_TIMEOUT_MS", "2000"))));
         app.start();
 
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        int waited = 0;
+        while (!app.isConnected() && waited < 50) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            ++waited;
+        }
+
+        if (!app.isConnected()) {
+            std::cerr << "[TestPub] 客户端未连接，跳过发布" << std::endl;
+            app.stop();
+            return 2;
+        }
 
         auto onSuccess = [](const std::string& mid) {
             std::cout << "[TestPub] 发布成功: " << mid << std::endl;
@@ -66,23 +76,33 @@ public:
             std::cerr << "[TestPub] 发布失败: " << mid << ", reason=" << reason << std::endl;
         };
 
+        //"{\"msgId\":\"1001\",\"time\":1717600000000,\"sys\":{\"ack\":1},\"data\":{\"temp_value\":{\"value\":99,\"time\":1717600000000}}}",
         if (backend == "tuya") {
             const std::string topic = "tylink/" + userId + "/thing/property/report";
-            app.publish(topic,
-                        "{\"msgId\":\"1001\",\"time\":1717600000000,\"sys\":{\"ack\":1},\"data\":{\"temp\":{\"value\":22.1,\"time\":1717600000000}}}",
-                        1,
-                        false,
-                        "tuya-msg-1",
-                        onSuccess,
-                        onFailure);
+            if (app.isConnected()) {
+                app.publish(topic,
+                    "{\"msgId\":\"1001\",\"time\":1717600000000,\"sys\":{\"ack\":1},\"data\":{\"temp_value\":{\"value\":75,\"time\":1717600000000}, \"battery_percentage\":{\"value\":74,\"time\":1717600000000}}}",
+                            
+                            1,
+                            false,
+                            "tuya-msg-1",
+                            onSuccess,
+                            onFailure);
+            }
         } else {
-            app.publish("demo/qos0", "deviceId=d1001;temp=22.1", 0, false, "msg-q0-1", onSuccess, onFailure);
-            app.publish("demo/qos1", "deviceId=d1002;temp=23.2", 1, false, "msg-q1-1", onSuccess, onFailure);
-            app.publish("demo/qos2", "deviceId=d1003;temp=24.3", 2, false, "msg-q2-1", onSuccess, onFailure);
+            if (app.isConnected()) {
+                app.publish("demo/qos0", "deviceId=d1001;temp=22.1", 0, false, "msg-q0-1", onSuccess, onFailure);
+            }
+            if (app.isConnected()) {
+                app.publish("demo/qos1", "deviceId=d1002;temp=23.2", 1, false, "msg-q1-1", onSuccess, onFailure);
+            }
+            if (app.isConnected()) {
+                app.publish("demo/qos2", "deviceId=d1003;temp=24.3", 2, false, "msg-q2-1", onSuccess, onFailure);
+            }
         }
 
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-        app.stop();
+        std::this_thread::sleep_for(std::chrono::seconds(10000));
+        //app.stop();
         return 0;
     }
 };

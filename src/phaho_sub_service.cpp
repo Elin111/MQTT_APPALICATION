@@ -15,23 +15,31 @@ public:
     void on_failure(const mqtt::token&) override {
         std::cerr << "[Sub][Connect] 连接失败，重试次数: " << retryCnt << std::endl;
         if (retryCnt < svc.maxConnectRetry) {
+            ++retryCnt;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            svc.connectCb = std::make_shared<connectCallBack>(svc, retryCnt + 1);
             try {
-                svc.client.connect(svc.connOpts, nullptr, *svc.connectCb);
+                svc.client.connect(svc.connOpts, nullptr, *this);
+                return;
             } catch (const mqtt::exception& e) {
                 std::cerr << "[Sub][Connect] 重连异常: " << e.what() << std::endl;
             }
         }
+        svc.connectedFlag.store(false);
+        if (svc.onConnectionLost) {
+            svc.onConnectionLost("connect failed");
+        }
     }
 
     void on_success(const mqtt::token&) override {
+        retryCnt = 0;
         svc.connectedFlag.store(true);
         std::cout << "[Sub][Connect] 连接成功" << std::endl;
         if (svc.onConnected) {
             svc.onConnected();
         }
     }
+
+    void resetRetry() { retryCnt = 0; }
 
 private:
     phahoSubService& svc;
@@ -44,6 +52,7 @@ public:
                 std::string mid,
                 std::string t,
                 int q,
+                bool isUnsub,
                 DeliverySuccessHandler ok,
                 DeliveryFailureHandler fail,
                 int retry)
@@ -51,41 +60,39 @@ public:
           messageId(std::move(mid)),
           topic(std::move(t)),
           qos(q),
+          unsubscribeOp(isUnsub),
           onSuccess(std::move(ok)),
           onFailure(std::move(fail)),
           retryCnt(retry) {}
 
     void on_failure(const mqtt::token&) override {
-        std::cerr << "[Sub][Subscribe] 订阅失败, messageId=" << messageId
+        std::cerr << "[Sub][" << (unsubscribeOp ? "Unsubscribe" : "Subscribe")
+                  << "] 失败, messageId=" << messageId
                   << ", retry=" << retryCnt << std::endl;
         if (retryCnt < svc.maxSubscribeRetry) {
-            auto next = std::make_shared<subCallBack>(svc,
-                                                      messageId,
-                                                      topic,
-                                                      qos,
-                                                      onSuccess,
-                                                      onFailure,
-                                                      retryCnt + 1);
-            {
-                std::lock_guard<std::mutex> lk(svc.callbackMutex);
-                svc.subCbMap[messageId] = next;
-            }
+            ++retryCnt;
             try {
-                svc.client.subscribe(topic, qos, nullptr, *next);
+                if (unsubscribeOp) {
+                    svc.client.unsubscribe(topic, nullptr, *this);
+                } else {
+                    svc.client.subscribe(topic, qos, nullptr, *this);
+                }
                 return;
             } catch (const mqtt::exception& e) {
-                std::cerr << "[Sub][Subscribe] 重试异常: " << e.what() << std::endl;
+                std::cerr << "[Sub][" << (unsubscribeOp ? "Unsubscribe" : "Subscribe")
+                          << "] 重试异常: " << e.what() << std::endl;
             }
         }
 
         if (onFailure) {
-            onFailure(messageId, "subscribe failed");
+            onFailure(messageId, unsubscribeOp ? "unsubscribe failed" : "subscribe failed");
         }
         svc.eraseSubCallback(messageId);
     }
 
     void on_success(const mqtt::token&) override {
-        std::cout << "[Sub][Subscribe] 订阅成功, messageId=" << messageId << std::endl;
+        std::cout << "[Sub][" << (unsubscribeOp ? "Unsubscribe" : "Subscribe")
+                  << "] 成功, messageId=" << messageId << std::endl;
         if (onSuccess) {
             onSuccess(messageId);
         }
@@ -97,6 +104,7 @@ private:
     std::string messageId;
     std::string topic;
     int qos;
+    bool unsubscribeOp;
     DeliverySuccessHandler onSuccess;
     DeliveryFailureHandler onFailure;
     int retryCnt;
@@ -120,7 +128,6 @@ public:
         if (svc.onConnectionLost) {
             svc.onConnectionLost(cause);
         }
-        svc.connect();
     }
 
     void message_arrived(mqtt::const_message_ptr msg) override {
@@ -149,7 +156,7 @@ phahoSubService::phahoSubService(const std::string& server, const std::string& u
     connOpts.set_clean_session(true);
     connOpts.set_connect_timeout(kConnectTimeoutSec);
     connOpts.set_keep_alive_interval(20);
-    connOpts.set_automatic_reconnect(true);
+    connOpts.set_automatic_reconnect(false);
 
     pahoCb = std::make_shared<phahoPusbCallback>(*this);
     client.set_callback(*pahoCb);
@@ -160,7 +167,15 @@ phahoSubService::~phahoSubService() {
 }
 
 bool phahoSubService::connect() {
-    connectCb = std::make_shared<connectCallBack>(*this, 0);
+    {
+        std::lock_guard<std::mutex> lk(callbackMutex);
+        if (!connectCb) {
+            connectCb = std::make_shared<connectCallBack>(*this, 0);
+        } else {
+            connectCb->resetRetry();
+        }
+    }
+
     try {
         client.connect(connOpts, nullptr, *connectCb);
         return true;
@@ -188,6 +203,7 @@ bool phahoSubService::subscribe(const std::string& topic,
                                             messageId,
                                             topic,
                                             qos,
+                                            false,
                                             onSuccess,
                                             onFailure,
                                             0);
@@ -201,6 +217,46 @@ bool phahoSubService::subscribe(const std::string& topic,
         return true;
     } catch (const mqtt::exception& e) {
         std::cerr << "[Sub][Subscribe] 异常: " << e.what() << std::endl;
+        if (onFailure) {
+            onFailure(messageId, e.what());
+        }
+        eraseSubCallback(messageId);
+        return false;
+    }
+}
+
+bool phahoSubService::unsubscribe(const std::string& topic,
+                                  const std::string&,
+                                  int,
+                                  bool,
+                                  const std::string& messageId,
+                                  DeliverySuccessHandler onSuccess,
+                                  DeliveryFailureHandler onFailure) {
+    if (!connectedFlag.load()) {
+        if (onFailure) {
+            onFailure(messageId, "not connected");
+        }
+        return false;
+    }
+
+    auto cb = std::make_shared<subCallBack>(*this,
+                                            messageId,
+                                            topic,
+                                            0,
+                                            true,
+                                            onSuccess,
+                                            onFailure,
+                                            0);
+    {
+        std::lock_guard<std::mutex> lk(callbackMutex);
+        subCbMap[messageId] = cb;
+    }
+
+    try {
+        client.unsubscribe(topic, nullptr, *cb);
+        return true;
+    } catch (const mqtt::exception& e) {
+        std::cerr << "[Sub][Unsubscribe] 异常: " << e.what() << std::endl;
         if (onFailure) {
             onFailure(messageId, e.what());
         }

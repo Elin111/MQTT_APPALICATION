@@ -29,4 +29,13 @@ public:
                            const std::string& messageId,
                            DeliverySuccessHandler onSuccess,
                            DeliveryFailureHandler onFailure) = 0;
+
+    // 取消订阅（保留参数形式与需求一致）
+    virtual bool unsubscribe(const std::string& topic,
+                             const std::string& payload,
+                             int qos,
+                             bool retain,
+                             const std::string& messageId,
+                             DeliverySuccessHandler onSuccess,
+                             DeliveryFailureHandler onFailure) = 0;
 };

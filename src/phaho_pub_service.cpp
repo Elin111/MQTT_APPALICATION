@@ -15,23 +15,31 @@ public:
     void on_failure(const mqtt::token&) override {
         std::cerr << "[Pub][Connect] 连接失败，重试次数: " << retryCnt << std::endl;
         if (retryCnt < svc.maxConnectRetry) {
+            ++retryCnt;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            svc.connectCb = std::make_shared<connectCallBack>(svc, retryCnt + 1);
             try {
-                svc.client.connect(svc.connOpts, nullptr, *svc.connectCb);
+                svc.client.connect(svc.connOpts, nullptr, *this);
+                return;
             } catch (const mqtt::exception& e) {
                 std::cerr << "[Pub][Connect] 重连异常: " << e.what() << std::endl;
             }
         }
+        svc.connectedFlag.store(false);
+        if (svc.onConnectionLost) {
+            svc.onConnectionLost("connect failed");
+        }
     }
 
     void on_success(const mqtt::token&) override {
+        retryCnt = 0;
         svc.connectedFlag.store(true);
         std::cout << "[Pub][Connect] 连接成功" << std::endl;
         if (svc.onConnected) {
             svc.onConnected();
         }
     }
+
+    void resetRetry() { retryCnt = 0; }
 
 private:
     phahoPubService& svc;
@@ -63,24 +71,12 @@ public:
         std::cerr << "[Pub][Publish] 发布失败, messageId=" << messageId
                   << ", retry=" << retryCnt << std::endl;
         if (retryCnt < svc.maxPublishRetry) {
-            auto next = std::make_shared<pubCallBack>(svc,
-                                                      messageId,
-                                                      topic,
-                                                      payload,
-                                                      qos,
-                                                      retain,
-                                                      onSuccess,
-                                                      onFailure,
-                                                      retryCnt + 1);
-            {
-                std::lock_guard<std::mutex> lk(svc.callbackMutex);
-                svc.pubCbMap[messageId] = next;
-            }
+            ++retryCnt;
             try {
                 mqtt::message_ptr msg = mqtt::make_message(topic, payload);
                 msg->set_qos(qos);
                 msg->set_retained(retain);
-                svc.client.publish(msg, nullptr, *next);
+                svc.client.publish(msg, nullptr, *this);
                 return;
             } catch (const mqtt::exception& e) {
                 std::cerr << "[Pub][Publish] 重试异常: " << e.what() << std::endl;
@@ -131,7 +127,6 @@ public:
         if (svc.onConnectionLost) {
             svc.onConnectionLost(cause);
         }
-        svc.connect();
     }
 
     void delivery_complete(mqtt::delivery_token_ptr tok) override {
@@ -157,7 +152,7 @@ phahoPubService::phahoPubService(const std::string& server, const std::string& u
     connOpts.set_clean_session(true);
     connOpts.set_connect_timeout(kConnectTimeoutSec);
     connOpts.set_keep_alive_interval(20);
-    connOpts.set_automatic_reconnect(true);
+    connOpts.set_automatic_reconnect(false);
 
     pahoCb = std::make_shared<phahoPusbCallback>(*this);
     client.set_callback(*pahoCb);
@@ -168,7 +163,14 @@ phahoPubService::~phahoPubService() {
 }
 
 bool phahoPubService::connect() {
-    connectCb = std::make_shared<connectCallBack>(*this, 0);
+    {
+        std::lock_guard<std::mutex> lk(callbackMutex);
+        if (!connectCb) {
+            connectCb = std::make_shared<connectCallBack>(*this, 0);
+        } else {
+            connectCb->resetRetry();
+        }
+    }
     try {
         client.connect(connOpts, nullptr, *connectCb);
         return true;

@@ -17,7 +17,7 @@
 // 1) 管理连接生命周期
 // 2) 多生产者-单消费者异步发送
 // 3) 超时老化与重试
-class PubServiceAppalication : public pubIService {
+class PubServiceAppalication{
 public:
     explicit PubServiceAppalication(const std::string& server,
                                     const std::string& userId,
@@ -30,23 +30,46 @@ public:
                                     uint16_t tuyaPort = 8883,
                                     uint32_t tuyaKeepalive = 60,
                                     uint32_t tuyaTimeoutMs = 2000);
-    ~PubServiceAppalication() override;
+    ~PubServiceAppalication();
 
     bool start();
     void stop();
 
-    bool connect() override;
+    bool connect();
     bool publish(const std::string& topic,
                  const std::string& payload,
                  int qos,
                  bool retain,
                  const std::string& messageId,
                  DeliverySuccessHandler onSuccess,
-                 DeliveryFailureHandler onFailure) override;
+                 DeliveryFailureHandler onFailure);
+    bool isConnected() const;
 
     int running; // 启用标志：1运行，0停止（按需求保留int）
 
 private:
+    enum class ClientState {
+        INIT,
+        WAITING_CONNECT,
+        CONNECTED,
+        DISCONNECTING,
+        DISCONNECTED
+    };
+
+    enum class CtrlEventType {
+        CONNECT,
+        CONNECTED,
+        CONNECT_FAILED,
+        CONNECTION_LOST,
+        DISCONNECT,
+        STOP
+    };
+
+    struct CtrlEvent {
+        CtrlEventType type = CtrlEventType::CONNECT;
+        std::string reason;
+    };
+
     struct PublishTask {
         mqttPacked msg;
         DeliverySuccessHandler onSuccess;
@@ -75,14 +98,23 @@ private:
     std::thread retryThread;               // 超时轮询线程
     std::mutex retryMutex;
 
+    std::thread ctrlThread;
+    std::queue<CtrlEvent> ctrlEventQueue;
+    std::mutex ctrlMutex;
+    std::condition_variable ctrlCv;
+    std::atomic<ClientState> clientState;
+    int reconnectIntervalMs;
+
     std::atomic<bool> stopping;
     int retryTimeoutMs;
     int maxRetryTimes;
 
     void pubLoop();
     void retryLoop();
+    void ctrlLoop();
 
     bool enqueueOne(const PublishTask& task);
     void markDelivered(const std::string& messageId);
     void clearAllQueues();
+    void enqueueCtrlEvent(CtrlEventType type, const std::string& reason = "");
 };

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <functional>
 #include <iostream>
 
@@ -17,11 +18,13 @@ subServiceAppalication::subServiceAppalication(const std::string& server,
                                                uint16_t tuyaPort,
                                                uint32_t tuyaKeepalive,
                                                uint32_t tuyaTimeoutMs)
-    : subIService(server, userId),
+    : 
       running(0),
       clientCnt(clientCnt_),
       maxRecive(maxReceive),
       backend(backend_),
+      clientState(ClientState::INIT),
+      reconnectIntervalMs(1000),
       stopping(false) {
     std::transform(backend.begin(), backend.end(), backend.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -50,13 +53,11 @@ subServiceAppalication::subServiceAppalication(const std::string& server,
 
     if (std::shared_ptr<phahoSubService> paho = std::dynamic_pointer_cast<phahoSubService>(mqttService)) {
         paho->setOnConnected([this]() {
-            running = 1;
-            std::cout << "[SubApp] 连接建立，running=1" << std::endl;
+            enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECTED, "paho connected", {}});
         });
 
         paho->setOnConnectionLost([this](const std::string& cause) {
-            running = 0;
-            std::cerr << "[SubApp] 连接中断，running=0, cause=" << cause << std::endl;
+            enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECTION_LOST, cause, {}});
         });
 
         paho->setOnMessageArrived([this](const mqttAssemblePacked& msg) {
@@ -70,13 +71,11 @@ subServiceAppalication::subServiceAppalication(const std::string& server,
 
     if (std::shared_ptr<tuyaSubService> tuya = std::dynamic_pointer_cast<tuyaSubService>(mqttService)) {
         tuya->setOnConnected([this]() {
-            running = 1;
-            std::cout << "[SubApp] Tuya连接建立，running=1" << std::endl;
+            enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECTED, "tuya connected", {}});
         });
 
         tuya->setOnConnectionLost([this](const std::string& cause) {
-            running = 0;
-            std::cerr << "[SubApp] Tuya连接中断，running=0, cause=" << cause << std::endl;
+            enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECTION_LOST, cause, {}});
         });
 
         tuya->setOnMessageArrived([this](const mqttAssemblePacked& msg) {
@@ -95,14 +94,17 @@ subServiceAppalication::~subServiceAppalication() {
 
 bool subServiceAppalication::start() {
     stopping.store(false);
-    if (!connect()) {
-        std::cerr << "[SubApp] connect发起失败" << std::endl;
+
+    if (!ctrlThread.joinable()) {
+        ctrlThread = std::thread(&subServiceAppalication::ctrlLoop, this);
     }
 
     dispatcherThread = std::thread(&subServiceAppalication::dispatcherLoop, this);
     for (int i = 0; i < clientCnt; ++i) {
         workerThread.push_back(std::thread(&subServiceAppalication::workerLoop, this, i));
     }
+
+    enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECT, "start", {}});
     return true;
 }
 
@@ -110,6 +112,9 @@ void subServiceAppalication::stop() {
     if (stopping.exchange(true)) {
         return;
     }
+
+    enqueueCtrlEvent(CtrlEvent{CtrlEventType::DISCONNECT, "stop", {}});
+    enqueueCtrlEvent(CtrlEvent{CtrlEventType::STOP, "stop", {}});
 
     running = 0;
     ingressCv.notify_all();
@@ -126,19 +131,31 @@ void subServiceAppalication::stop() {
             workerThread[i].join();
         }
     }
+    workerThread.clear();
+
+    if (ctrlThread.joinable()) {
+        ctrlThread.join();
+    }
 
     clearAllQueues();
-
-    if (std::shared_ptr<phahoSubService> paho = std::dynamic_pointer_cast<phahoSubService>(mqttService)) {
-        paho->disconnect();
-    }
-    if (std::shared_ptr<tuyaSubService> tuya = std::dynamic_pointer_cast<tuyaSubService>(mqttService)) {
-        tuya->disconnect();
-    }
 }
 
 bool subServiceAppalication::connect() {
-    return mqttService && mqttService->connect();
+    if (stopping.load()) {
+        return false;
+    }
+    enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECT, "api connect", {}});
+    return true;
+}
+
+bool subServiceAppalication::isConnected() const {
+    // if (std::shared_ptr<phahoSubService> paho = std::dynamic_pointer_cast<phahoSubService>(mqttService)) {
+    //     return paho->isConnected();
+    // }
+    // if (std::shared_ptr<tuyaSubService> tuya = std::dynamic_pointer_cast<tuyaSubService>(mqttService)) {
+    //     return tuya->isConnected();
+    // }
+    return clientState.load() == ClientState::CONNECTED;
 }
 
 bool subServiceAppalication::subscribe(const std::string& topic,
@@ -155,13 +172,83 @@ bool subServiceAppalication::subscribe(const std::string& topic,
         return false;
     }
 
-    return mqttService->subscribe(topic,
-                                  payload,
-                                  qos,
-                                  retain,
-                                  messageId,
-                                  onSuccess,
-                                  onFailure);
+    if (!isConnected()) {
+        if (onFailure) {
+            onFailure(messageId, "client not connected");
+        }
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(topicStateMutex);
+        auto it = topicStateMap.find(topic);
+        if (it != topicStateMap.end() &&
+            (it->second == TopicState::PENDING || it->second == TopicState::SUBSCRIBED)) {
+            if (onFailure) {
+                onFailure(messageId, "topic already subscribed or pending");
+            }
+            return false;
+        }
+        topicStateMap[topic] = TopicState::PENDING;
+    }
+
+    SubscribeTask task;
+    task.topic = topic;
+    task.payload = payload;
+    task.qos = qos;
+    task.retain = retain;
+    task.messageId = messageId;
+    task.onSuccess = std::move(onSuccess);
+    task.onFailure = std::move(onFailure);
+
+    enqueueCtrlEvent(CtrlEvent{CtrlEventType::SUBSCRIBE, "", task});
+    return true;
+}
+
+bool subServiceAppalication::unsubscribe(const std::string& topic,
+                                         const std::string& payload,
+                                         int qos,
+                                         bool retain,
+                                         const std::string& messageId,
+                                         DeliverySuccessHandler onSuccess,
+                                         DeliveryFailureHandler onFailure) {
+    if (stopping.load()) {
+        if (onFailure) {
+            onFailure(messageId, "service stopping");
+        }
+        return false;
+    }
+
+    if (!isConnected()) {
+        if (onFailure) {
+            onFailure(messageId, "client not connected");
+        }
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(topicStateMutex);
+        auto it = topicStateMap.find(topic);
+        if (it == topicStateMap.end() || it->second != TopicState::SUBSCRIBED) {
+            if (onFailure) {
+                onFailure(messageId, "topic not subscribed");
+            }
+            return false;
+        }
+        topicStateMap[topic] = TopicState::PENDING;
+    }
+
+    SubscribeTask task;
+    task.topic = topic;
+    task.payload = payload;
+    task.qos = qos;
+    task.retain = retain;
+    task.messageId = messageId;
+    task.onSuccess = std::move(onSuccess);
+    task.onFailure = std::move(onFailure);
+
+    enqueueCtrlEvent(CtrlEvent{CtrlEventType::UNSUBSCRIBE, "", task});
+    return true;
 }
 
 void subServiceAppalication::dispatcherLoop() {
@@ -242,6 +329,148 @@ void subServiceAppalication::workerLoop(int index) {
     }
 }
 
+void subServiceAppalication::ctrlLoop() {
+    while (true) {
+        CtrlEvent event;
+        {
+            std::unique_lock<std::mutex> lk(ctrlMutex);
+            ctrlCv.wait(lk, [this]() { return !ctrlEventQueue.empty(); });
+            event = ctrlEventQueue.front();
+            ctrlEventQueue.pop();
+        }
+
+        if (event.type == CtrlEventType::STOP) {
+            break;
+        }
+
+        if (event.type == CtrlEventType::CONNECT) {
+            ClientState state = clientState.load();
+            if (state == ClientState::WAITING_CONNECT || state == ClientState::CONNECTED) {
+                continue;
+            }
+
+            clientState.store(ClientState::WAITING_CONNECT);
+            bool ok = mqttService && mqttService->connect();
+            if (backend == "tuya") {
+                if (ok) {
+                    clientState.store(ClientState::CONNECTED);
+                    running = 1;
+                } else {
+                    enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECT_FAILED, "tuya connect failed", {}});
+                }
+            } else if (!ok) {
+                enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECT_FAILED, "paho connect request failed", {}});
+            }
+            continue;
+        }
+
+        if (event.type == CtrlEventType::CONNECTED) {
+            clientState.store(ClientState::CONNECTED);
+            running = 1;
+            std::cout << "[SubApp][CTRL] connected" << std::endl;
+            continue;
+        }
+
+        if (event.type == CtrlEventType::CONNECT_FAILED || event.type == CtrlEventType::CONNECTION_LOST) {
+            running = 0;
+            clientState.store(ClientState::DISCONNECTED);
+            std::cerr << "[SubApp][CTRL] disconnected/fail: " << event.reason << std::endl;
+            if (!stopping.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(reconnectIntervalMs));
+                enqueueCtrlEvent(CtrlEvent{CtrlEventType::CONNECT, "reconnect", {}});
+            }
+            continue;
+        }
+
+        if (event.type == CtrlEventType::DISCONNECT) {
+            clientState.store(ClientState::DISCONNECTING);
+            running = 0;
+            if (std::shared_ptr<phahoSubService> paho = std::dynamic_pointer_cast<phahoSubService>(mqttService)) {
+                paho->disconnect();
+            }
+            if (std::shared_ptr<tuyaSubService> tuya = std::dynamic_pointer_cast<tuyaSubService>(mqttService)) {
+                tuya->disconnect();
+            }
+            clientState.store(ClientState::DISCONNECTED);
+            continue;
+        }
+
+        if (event.type == CtrlEventType::SUBSCRIBE) {
+            SubscribeTask task = event.task;
+            auto successWrap = [this, topic = task.topic, userSuccess = task.onSuccess](const std::string& mid) {
+                {
+                    std::lock_guard<std::mutex> lk(topicStateMutex);
+                    topicStateMap[topic] = TopicState::SUBSCRIBED;
+                }
+                if (userSuccess) {
+                    userSuccess(mid);
+                }
+            };
+
+            auto failureWrap = [this, topic = task.topic, userFailure = task.onFailure](const std::string& mid,
+                                                                                         const std::string& reason) {
+                {
+                    std::lock_guard<std::mutex> lk(topicStateMutex);
+                    topicStateMap[topic] = TopicState::FAILED;
+                }
+                if (userFailure) {
+                    userFailure(mid, reason);
+                }
+            };
+
+            bool ok = mqttService->subscribe(task.topic,
+                                             task.payload,
+                                             task.qos,
+                                             task.retain,
+                                             task.messageId,
+                                             successWrap,
+                                             failureWrap);
+            if (!ok) {
+                std::lock_guard<std::mutex> lk(topicStateMutex);
+                topicStateMap[task.topic] = TopicState::FAILED;
+            }
+            continue;
+        }
+
+        if (event.type == CtrlEventType::UNSUBSCRIBE) {
+            SubscribeTask task = event.task;
+            auto successWrap = [this, topic = task.topic, userSuccess = task.onSuccess](const std::string& mid) {
+                {
+                    std::lock_guard<std::mutex> lk(topicStateMutex);
+                    topicStateMap[topic] = TopicState::NONE;
+                }
+                if (userSuccess) {
+                    userSuccess(mid);
+                }
+            };
+
+            auto failureWrap = [this, topic = task.topic, userFailure = task.onFailure](const std::string& mid,
+                                                                                         const std::string& reason) {
+                {
+                    std::lock_guard<std::mutex> lk(topicStateMutex);
+                    topicStateMap[topic] = TopicState::SUBSCRIBED;
+                }
+                if (userFailure) {
+                    userFailure(mid, reason);
+                }
+            };
+
+            bool ok = mqttService->unsubscribe(task.topic,
+                                               task.payload,
+                                               task.qos,
+                                               task.retain,
+                                               task.messageId,
+                                               successWrap,
+                                               failureWrap);
+            if (!ok) {
+                std::lock_guard<std::mutex> lk(topicStateMutex);
+                topicStateMap[task.topic] = TopicState::SUBSCRIBED;
+            }
+            continue;
+        }
+    }
+}
+
 std::string subServiceAppalication::extractBizKey(const std::string& payload, const std::string& topic) const {
     const std::string key = "deviceId=";
     std::size_t pos = payload.find(key);
@@ -276,4 +505,12 @@ void subServiceAppalication::clearAllQueues() {
             subMsgQueue[idx].pop();
         }
     }
+}
+
+void subServiceAppalication::enqueueCtrlEvent(const CtrlEvent& event) {
+    {
+        std::lock_guard<std::mutex> lk(ctrlMutex);
+        ctrlEventQueue.push(event);
+    }
+    ctrlCv.notify_one();
 }

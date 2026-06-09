@@ -62,6 +62,7 @@ bool tuyaPubService::initClient() {
     }
 
     inited.store(true);
+    std::cout<< "[TuyaPub] init  ret=" << ret << std::endl;
     return true;
 }
 
@@ -76,7 +77,9 @@ bool tuyaPubService::connect() {
         return false;
     }
 
-    ensureLoopThread();
+    ensureLoopThread();//启用收包循环
+
+    std::cout << "tuyaPubService connected" << std::endl;
     return true;
 }
 
@@ -87,12 +90,13 @@ bool tuyaPubService::publish(const std::string& topic,
                              const std::string& messageId,
                              DeliverySuccessHandler onSuccess,
                              DeliveryFailureHandler onFailure) {
-    if (!connectedFlag.load()) {
-        if (onFailure) {
-            onFailure(messageId, "not connected");
-        }
-        return false;
-    }
+    //由外部的pub_service_application维护客户端状态
+    // if (!connectedFlag.load()) {
+    //     if (onFailure) {
+    //         onFailure(messageId, "not connected");
+    //     }
+    //     return false;
+    // }
 
     uint16_t msgid = mqtt_client_publish(context.mqtt_client,
                                          topic.c_str(),
@@ -151,6 +155,7 @@ void tuyaPubService::setOnDeliveryComplete(const std::function<void(const std::s
     std::lock_guard<std::mutex> lk(callbackMutex);
     onDeliveryComplete = cb;
 }
+
 
 void tuyaPubService::onConnectedThunk(tuya_mqtt_context_t*, void* user_data) {
     if (!user_data) {

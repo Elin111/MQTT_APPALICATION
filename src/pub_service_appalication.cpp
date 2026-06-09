@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <iostream>
 #include <thread>
 
@@ -19,11 +20,13 @@ PubServiceAppalication::PubServiceAppalication(const std::string& server,
                                                uint16_t tuyaPort,
                                                uint32_t tuyaKeepalive,
                                                uint32_t tuyaTimeoutMs)
-    : pubIService(server, userId),
+    : 
       running(0),
       backend(backend_),
       maxnflight(maxInflight),
       maxQueue(maxQueueSize),
+      clientState(ClientState::INIT),
+      reconnectIntervalMs(1000),
       stopping(false),
       retryTimeoutMs(retryTimeout),
       maxRetryTimes(maxRetry) {
@@ -44,13 +47,11 @@ PubServiceAppalication::PubServiceAppalication(const std::string& server,
 
     if (std::shared_ptr<phahoPubService> paho = std::dynamic_pointer_cast<phahoPubService>(mqttService)) {
         paho->setOnConnected([this]() {
-            running = 1;
-            std::cout << "[PubApp] 连接建立，running=1" << std::endl;
+            enqueueCtrlEvent(CtrlEventType::CONNECTED, "paho connected");
         });
 
         paho->setOnConnectionLost([this](const std::string& cause) {
-            running = 0;
-            std::cerr << "[PubApp] 连接中断，running=0, cause=" << cause << std::endl;
+            enqueueCtrlEvent(CtrlEventType::CONNECTION_LOST, cause);
         });
 
         paho->setOnDeliveryComplete([this](const std::string& messageId) {
@@ -60,13 +61,11 @@ PubServiceAppalication::PubServiceAppalication(const std::string& server,
 
     if (std::shared_ptr<tuyaPubService> tuya = std::dynamic_pointer_cast<tuyaPubService>(mqttService)) {
         tuya->setOnConnected([this]() {
-            running = 1;
-            std::cout << "[PubApp] Tuya连接建立，running=1" << std::endl;
+            enqueueCtrlEvent(CtrlEventType::CONNECTED, "tuya connected");
         });
 
         tuya->setOnConnectionLost([this](const std::string& cause) {
-            running = 0;
-            std::cerr << "[PubApp] Tuya连接中断，running=0, cause=" << cause << std::endl;
+            enqueueCtrlEvent(CtrlEventType::CONNECTION_LOST, cause);
         });
 
         tuya->setOnDeliveryComplete([this](const std::string& messageId) {
@@ -81,12 +80,15 @@ PubServiceAppalication::~PubServiceAppalication() {
 
 bool PubServiceAppalication::start() {
     stopping.store(false);
-    if (!connect()) {
-        std::cerr << "[PubApp] connect发起失败" << std::endl;
+
+    if (!ctrlThread.joinable()) {
+        ctrlThread = std::thread(&PubServiceAppalication::ctrlLoop, this);
     }
 
     pubThread = std::thread(&PubServiceAppalication::pubLoop, this);
     retryThread = std::thread(&PubServiceAppalication::retryLoop, this);
+
+    enqueueCtrlEvent(CtrlEventType::CONNECT, "start");
     return true;
 }
 
@@ -94,6 +96,9 @@ void PubServiceAppalication::stop() {
     if (stopping.exchange(true)) {
         return;
     }
+
+    enqueueCtrlEvent(CtrlEventType::DISCONNECT, "stop");
+    enqueueCtrlEvent(CtrlEventType::STOP, "stop");
 
     running = 0;
     pubCv.notify_all();
@@ -104,19 +109,30 @@ void PubServiceAppalication::stop() {
     if (retryThread.joinable()) {
         retryThread.join();
     }
+    if (ctrlThread.joinable()) {
+        ctrlThread.join();
+    }
 
     clearAllQueues();
-
-    if (std::shared_ptr<phahoPubService> paho = std::dynamic_pointer_cast<phahoPubService>(mqttService)) {
-        paho->disconnect();
-    }
-    if (std::shared_ptr<tuyaPubService> tuya = std::dynamic_pointer_cast<tuyaPubService>(mqttService)) {
-        tuya->disconnect();
-    }
 }
 
 bool PubServiceAppalication::connect() {
-    return mqttService && mqttService->connect();
+    if (stopping.load()) {
+        return false;
+    }
+    enqueueCtrlEvent(CtrlEventType::CONNECT, "api connect");
+    return true;
+}
+
+bool PubServiceAppalication::isConnected() const {
+    // if (std::shared_ptr<phahoPubService> paho = std::dynamic_pointer_cast<phahoPubService>(mqttService)) {
+    //     return paho->isConnected();
+    // }
+    // if (std::shared_ptr<tuyaPubService> tuya = std::dynamic_pointer_cast<tuyaPubService>(mqttService)) {
+    //     return tuya->isConnected();
+    // }
+
+    return clientState.load() == ClientState::CONNECTED;
 }
 
 bool PubServiceAppalication::publish(const std::string& topic,
@@ -129,6 +145,13 @@ bool PubServiceAppalication::publish(const std::string& topic,
     if (stopping.load()) {
         if (onFailure) {
             onFailure(messageId, "service stopping");
+        }
+        return false;
+    }
+
+    if (!isConnected()) {
+        if (onFailure) {
+            onFailure(messageId, "client not connected");
         }
         return false;
     }
@@ -172,6 +195,13 @@ void PubServiceAppalication::pubLoop() {
         }
 
         for (std::size_t i = 0; i < batch.size(); ++i) {
+            if (!isConnected()) {
+                if (batch[i].onFailure) {
+                    batch[i].onFailure(batch[i].msg.messageId, "client not connected");
+                }
+                continue;
+            }
+
             RetryNode node;
             node.msg = batch[i].msg;
             node.onSuccess = batch[i].onSuccess;
@@ -213,9 +243,13 @@ void PubServiceAppalication::pubLoop() {
 
 void PubServiceAppalication::retryLoop() {
     while (!stopping.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::seconds(60));
         if (stopping.load()) {
             break;
+        }
+
+        if (!isConnected()) {
+            continue;
         }
 
         std::vector<RetryNode> timeoutNodes;
@@ -276,6 +310,77 @@ void PubServiceAppalication::retryLoop() {
     }
 }
 
+void PubServiceAppalication::ctrlLoop() {
+    while (true) {
+        CtrlEvent event;
+        {
+            std::unique_lock<std::mutex> lk(ctrlMutex);
+            ctrlCv.wait(lk, [this]() { return !ctrlEventQueue.empty(); });
+            event = ctrlEventQueue.front();
+            ctrlEventQueue.pop();
+        }
+
+        if (event.type == CtrlEventType::STOP) {
+            break;
+        }
+
+        if (event.type == CtrlEventType::CONNECT) {
+            ClientState state = clientState.load();
+            if (state == ClientState::WAITING_CONNECT || state == ClientState::CONNECTED) {
+                continue;
+            }
+
+            clientState.store(ClientState::WAITING_CONNECT);
+            bool ok = mqttService && mqttService->connect();
+
+            if (backend == "tuya") {
+                if (ok) {
+                    clientState.store(ClientState::CONNECTED);
+
+                    running = 1;
+                    std::cout << "PubServiceAppalication tuya connected" << std::endl;
+                } else {
+                    enqueueCtrlEvent(CtrlEventType::CONNECT_FAILED, "tuya connect failed");
+                }
+            } else if (!ok) {
+                enqueueCtrlEvent(CtrlEventType::CONNECT_FAILED, "paho connect request failed");
+            }
+            continue;
+        }
+
+        if (event.type == CtrlEventType::CONNECTED) {
+            clientState.store(ClientState::CONNECTED);
+            running = 1;
+            std::cout << "[PubApp][CTRL] connected" << std::endl;
+            continue;
+        }
+
+        if (event.type == CtrlEventType::CONNECT_FAILED || event.type == CtrlEventType::CONNECTION_LOST) {
+            running = 0;
+            clientState.store(ClientState::DISCONNECTED);
+            std::cerr << "[PubApp][CTRL] disconnected/fail: " << event.reason << std::endl;
+            if (!stopping.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(reconnectIntervalMs));
+                enqueueCtrlEvent(CtrlEventType::CONNECT, "reconnect");
+            }
+            continue;
+        }
+
+        if (event.type == CtrlEventType::DISCONNECT) {
+            clientState.store(ClientState::DISCONNECTING);
+            running = 0;
+            if (std::shared_ptr<phahoPubService> paho = std::dynamic_pointer_cast<phahoPubService>(mqttService)) {
+                paho->disconnect();
+            }
+            if (std::shared_ptr<tuyaPubService> tuya = std::dynamic_pointer_cast<tuyaPubService>(mqttService)) {
+                tuya->disconnect();
+            }
+            clientState.store(ClientState::DISCONNECTED);
+            continue;
+        }
+    }
+}
+
 bool PubServiceAppalication::enqueueOne(const PublishTask& task) {
     {
         std::lock_guard<std::mutex> lk(pubMsgQueueMutex);
@@ -307,4 +412,15 @@ void PubServiceAppalication::clearAllQueues() {
         std::lock_guard<std::mutex> lk(retryMutex);
         retryMsgQueue.clear();
     }
+}
+
+void PubServiceAppalication::enqueueCtrlEvent(CtrlEventType type, const std::string& reason) {
+    {
+        std::lock_guard<std::mutex> lk(ctrlMutex);
+        CtrlEvent event;
+        event.type = type;
+        event.reason = reason;
+        ctrlEventQueue.push(event);
+    }
+    ctrlCv.notify_one();
 }

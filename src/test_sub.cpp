@@ -29,17 +29,17 @@ public:
         std::string tuyaSecret;
 
         if (backend == "tuya") {
-            server = envOrDefault("TUYA_HOST", "m1.tuyacn.com");
-            userId = envOrDefault("TUYA_DEVICE_ID", "");
-            tuyaSecret = envOrDefault("TUYA_DEVICE_SECRET", "");
+            server = (argc > 2 && argv[2]) ? argv[2] : envOrDefault("TUYA_HOST", "m1.tuyacn.com");
+            userId = (argc > 3 && argv[3]) ? argv[3] : envOrDefault("TUYA_DEVICE_ID", "");
+            tuyaSecret = (argc > 4 && argv[4]) ? argv[4] : envOrDefault("TUYA_DEVICE_SECRET", "");
         } else {
             backend = "paho";
-            server = envOrDefault("PAHO_SERVER", "tcp://127.0.0.1:1883");
-            userId = envOrDefault("PAHO_CLIENT_ID", "sub-client-001");
+            server = (argc > 2 && argv[2]) ? argv[2] : envOrDefault("PAHO_SERVER", "tcp://127.0.0.1:1883");
+            userId = (argc > 3 && argv[3]) ? argv[3] : envOrDefault("PAHO_CLIENT_ID", "sub-client-001");
         }
 
         if (backend == "tuya" && (userId.empty() || tuyaSecret.empty())) {
-            std::cerr << "[TestSub] 请设置 TUYA_DEVICE_ID / TUYA_DEVICE_SECRET 环境变量" << std::endl;
+            std::cerr << "[TestSub] 请传入: tuyaHost deviceId deviceSecret (或设置 TUYA_DEVICE_ID / TUYA_DEVICE_SECRET)" << std::endl;
             return 1;
         }
 
@@ -54,7 +54,11 @@ public:
                                    static_cast<uint32_t>(std::stoi(envOrDefault("TUYA_TIMEOUT_MS", "2000"))));
         app.start();
 
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        int waited = 0;
+        while (!app.isConnected() && waited < 50) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ++waited;
+        }
 
         auto onSuccess = [](const std::string& mid) {
             std::cout << "[TestSub] 订阅成功: " << mid << std::endl;
@@ -64,15 +68,39 @@ public:
             std::cerr << "[TestSub] 订阅失败: " << mid << ", reason=" << reason << std::endl;
         };
 
+        if (!app.isConnected()) {
+            std::cerr << "[TestSub] 客户端未连接，跳过订阅" << std::endl;
+            app.stop();
+            return 2;
+        }
+
+        std::string topic;
         if (backend == "tuya") {
-            app.subscribe("tylink/" + userId + "/#", "", 1, false, "sub-tuya-001", onSuccess, onFailure);
+            topic = "tylink/" + userId + "/#";
+            if (app.isConnected()) {
+                app.subscribe(topic, "", 1, false, "sub-tuya-001", onSuccess, onFailure);
+            }
+            if (app.isConnected()) {
+                app.subscribe(topic, "", 1, false, "sub-tuya-dup", onSuccess, onFailure);
+            }
         } else {
-            app.subscribe("demo/#", "", 1, false, "sub-001", onSuccess, onFailure);
+            topic = "demo/#";
+            if (app.isConnected()) {
+                app.subscribe(topic, "", 1, false, "sub-001", onSuccess, onFailure);
+            }
+            if (app.isConnected()) {
+                app.subscribe(topic, "", 1, false, "sub-dup", onSuccess, onFailure);
+            }
         }
 
         std::cout << "[TestSub] 已启动，等待消息..." << std::endl;
-        std::this_thread::sleep_for(std::chrono::seconds(60));
+        std::this_thread::sleep_for(std::chrono::seconds(10));
 
+        if (app.isConnected()) {
+            app.unsubscribe(topic, "", 1, false, "unsub-001", onSuccess, onFailure);
+        }
+
+        std::this_thread::sleep_for(std::chrono::seconds(2));
         app.stop();
         return 0;
     }

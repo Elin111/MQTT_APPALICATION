@@ -25,6 +25,13 @@ public:
                    const std::string& messageId,
                    DeliverySuccessHandler onSuccess,
                    DeliveryFailureHandler onFailure) override;
+    bool unsubscribe(const std::string& topic,
+                     const std::string& payload,
+                     int qos,
+                     bool retain,
+                     const std::string& messageId,
+                     DeliverySuccessHandler onSuccess,
+                     DeliveryFailureHandler onFailure) override;
 
     void disconnect();
     bool isConnected() const;
@@ -48,7 +55,7 @@ private:
     std::atomic<bool> connectedFlag;           // 当前连接状态
 
     int maxConnectRetry;                       // 最大连接重试次数
-    int maxSubscribeRetry;                     // 最大订阅重试次数
+    int maxSubscribeRetry;                     // 最大订阅/取消订阅重试次数
 
     std::mutex callbackMutex;
     std::shared_ptr<connectCallBack> connectCb;
